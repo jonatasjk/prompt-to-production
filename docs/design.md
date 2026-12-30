@@ -1,6 +1,6 @@
 # prompt-to-production: design
 
-Status: draft, nothing built yet. Last updated: 2026-12-30.
+Status: stage 1 is built, with two checks left (see section 13). Stages 2 and 3 are planned. Last updated: 2026-12-30.
 
 ## 1. Goal
 
@@ -29,6 +29,7 @@ Give `ptp` an RFC and its tickets, and get back tested, reviewed code merged int
 | The orchestrator and agent code are written in Python | One language for the CLI, state machine and agent runners |
 | The orchestrator knows nothing about the target's stack | It only runs configured commands and reads exit codes, so any project can be used |
 | Tickets are Markdown files in stage 1 | No tracker integration is needed, and tickets can be versioned and reviewed |
+| Agents get file tools but no shell | Only the orchestrator runs commands, so an agent can't push, install packages or touch Git |
 | No web application at first | The CLI, herdr and GitHub PRs cover one user on one machine. See section 12 |
 | Agents sit behind one interface | Claude Code and pi can be swapped per role |
 | herdr is for visibility and alerts only | Workflow state stays in one place, owned by the orchestrator |
@@ -64,7 +65,20 @@ RFC + tickets
 | State store | Save state, attempts, costs and evidence |
 | Notifier | Tell the human when a decision is needed |
 
+### Where it runs
+
+| Part | Where |
+|---|---|
+| `ptp` | On the developer's machine, as a Python CLI installed with uv |
+| The project's services | Docker Compose or anything else the project uses, isolated per run |
+| Agents and project commands, stage 1 | On the developer's machine, in the run's worktree |
+| Agents and project commands, from stage 2 | In a disposable container per ticket |
+
+`ptp` itself doesn't run in Docker Compose. It isn't a long-running service, it would need the Docker socket, which gives root access to the host, and it uses local logins that agents shouldn't reach.
+
 ## 4. Ticket pipeline
+
+This is the full pipeline. Stage 1 goes from `VERIFYING` to `OPENING_PR` and then `DONE`, and a human merges.
 
 | State | Actor | Gate to leave the state |
 |---|---|---|
@@ -79,7 +93,7 @@ RFC + tickets
 | `CHECKING_MAIN` | Script | E2e passes on `main` |
 | `DONE` | - | - |
 
-Any state can move to `ESCALATED`. After the human answers, the ticket resumes from the state it left.
+Any state can move to `ESCALATED`. After the human answers, the ticket resumes from the state it left. A human can also commit a fix in the worktree before answering, and the run keeps it. Aborting moves the ticket to `ABORTED`.
 
 **What happens on failure**
 
@@ -94,7 +108,7 @@ Any state can move to `ESCALATED`. After the human answers, the ticket resumes f
 | Tests or e2e fail during `VERIFYING` | A diagnosis agent classifies it as a code, test or environment problem, and the ticket goes to the matching role |
 | E2E fails on `main` | See section 8 |
 
-**Default limits:** 3 coding rounds, 2 review rounds, 2 conflict resolution attempts, plus a time limit and budget for each agent call and each ticket. Reaching a limit escalates.
+**Default limits:** 3 test rounds, 3 coding rounds, 2 review rounds, 2 returns from verification, 2 conflict resolution attempts (stage 2), plus a time limit and budget for each agent call and each ticket. Reaching a limit escalates.
 
 ## 5. Agent roles
 
@@ -107,6 +121,7 @@ Any state can move to `ESCALATED`. After the human answers, the ticket resumes f
 | Resolver | Both tickets, both diffs, conflicts | Conflicted files | Resolution and reasoning |
 | Diagnosis agent | Failing output, diff, logs | Nothing | Cause and the role that should fix it |
 
+- Agents can only read, search and, for the test and coding roles, edit files in the worktree. The cost is that the coder sees test results only between rounds. Once agents run in containers, giving the coder a shell there is worth reconsidering.
 - Each call starts with fresh context. The reviewer never sees the coder's reasoning.
 - Write limits are enforced by the orchestrator, which checks the diff after each call. Prompts alone aren't enough.
 - The orchestrator makes the commits, so each step is a clean checkpoint.
@@ -121,7 +136,9 @@ class AgentRequest:
     cwd: Path
     output_schema: dict[str, Any]
     max_budget_usd: float
-    timeout_seconds: int
+    timeout_seconds: float
+    transcript_path: Path
+    model: str | None
 
 
 @dataclass(frozen=True)
@@ -137,7 +154,7 @@ class AgentRunner(Protocol):
 
 The runners call the agent CLIs as subprocesses, so Claude Code and pi work the same way.
 
-- **Claude Code:** `claude -p` with `--output-format json`, `--json-schema`, `--max-budget-usd`, and per-role tool and permission flags. The budget is a stop threshold and a run can slightly exceed it.
+- **Claude Code:** `claude -p` with `--output-format json`, `--json-schema`, `--max-budget-usd`, `--restricted`, and per-role tool flags. The budget is a stop threshold and a run can slightly exceed it.
 - **pi:** `pi -p --mode json`, with the tool allowlist set per role. The orchestrator validates the output and enforces limits itself.
 
 **Review verdict**
@@ -203,6 +220,7 @@ Read from `ptp.config.json` in the target repo, or from a file passed with `--co
   },
   "testPaths": ["tests/**", "e2e/**", "**/*.test.ts"],
   "escalatePaths": ["migrations/**", "infra/**", "**/auth/**"],
+  "env": { "PORT": "${PTP_PORT_0}" },
   "limits": {
     "parallelTickets": 3,
     "codingRounds": 3,
@@ -235,7 +253,7 @@ Not supported at first: one coding agent handles each ticket. Tickets that seem 
 
 Each ticket gets its own:
 
-- worktree and branch (`ptp/T-12`)
+- worktree and branch, named after the run (`ptp/t-12-3f9a2c`), so a ticket can be run again
 - port range, passed through environment variables
 - database and Compose project name, if the project uses them
 - logs and temporary files
@@ -264,17 +282,19 @@ Throughput is limited by this queue. If verifying and checking `main` takes 15 m
 State lives outside the target repo's tracked files, under `~/.ptp/runs/<run-id>/`:
 
 ```
-state.sqlite          tickets, states, attempts, costs, escalations
-plan.json             approved plan
-tickets/T-12/
-  transcripts/        one file per agent call
-  checks/             command output and exit codes
-  reviews/            structured verdicts
+ticket.md, rfc.md     copies of the inputs
+config.json           copy of the project config
+state.sqlite          state, verdicts, attempts, exit codes, costs, escalations
+transcripts/          one file per agent call
+checks/               command output
+worktree/             removed when the run ends
 ```
 
-- State is saved before and after each transition.
+In stage 1, a run is one ticket. Stage 3 adds the plan and groups its tickets.
+
+- State is saved after every step. An interrupted step starts again from the last saved commit.
 - Steps must be safe to repeat. For example, on resume the queue checks whether the PR was already merged before merging it.
-- `ptp resume` checks the saved state against Git and GitHub before continuing.
+- `ptp resume` first stops any process left by a killed run, then returns the worktree to the last saved commit.
 
 ## 10. Human involvement
 
@@ -282,17 +302,21 @@ tickets/T-12/
 
 - Approving the plan
 - Changes in `escalatePaths`, such as migrations, auth, payments and infrastructure
-- New dependencies
+- Dependency files, CI workflows and `ptp.config.json`, always
 - Any ticket that reaches a limit
 - Unclear or contradictory requirements
 
-**An escalation contains** the question, what was tried, the evidence, the options and a recommendation. It's delivered by desktop notification and herdr, if available. Other tickets keep running.
+**An escalation contains** the question, what was tried, the evidence, the options and a recommendation. Stage 1 shows it in the CLI and as a macOS notification. herdr alerts come later. From stage 3, other tickets keep running.
+
+Changes to sensitive files are escalated before any command runs with them. Approval covers that exact content, so a later change to the same file asks again.
 
 ## 11. Security
 
 - Agents get no production secrets. Their environment is built from an allowlist, not inherited.
 - Only the merge step has credentials to push or merge.
-- On a developer machine, agents could still reach local SSH keys and the `gh` login. Before auto-merge is enabled, they must run in a sandbox or container that blocks this.
+- On a developer machine, agents could still reach local SSH keys and the `gh` login. Before auto-merge is enabled, they must run in a container that blocks this.
+- The project's commands need the same container, because tests execute code the agents wrote. Only `ptp`, with its Git and GitHub credentials, stays outside.
+- **Accepted risk in stage 1:** that code runs on the developer's machine before anyone has seen it. Only use trusted tickets and repos.
 - Tickets, web pages and dependencies are untrusted input and can contain instructions aimed at agents. Limited permissions are the main defense.
 - Agents can't change `ptp.config.json`, CI workflows or the orchestrator without escalating.
 
@@ -302,10 +326,10 @@ tickets/T-12/
 
 | Command | Purpose | Stage |
 |---|---|---|
-| `ptp run <ticket.md> --repo <path> [--config <path>]` | Run one ticket | 1 |
+| `ptp run <ticket.md> --repo <path> [--config <path>] [--rfc <path>] [--no-pr]` | Run one ticket | 1 |
 | `ptp status [run-id]` | Show states, attempts and cost | 1 |
 | `ptp resume <run-id>` | Continue after a stop or crash | 1 |
-| `ptp answer <escalation-id>` | Answer an escalation | 1 |
+| `ptp answer <escalation-id> retry\|approve\|abort [--message <text>]` | Answer an escalation and continue | 1 |
 | `ptp plan <rfc.md> <tickets-dir>` | Create a plan for approval | 3 |
 | `ptp start <plan>` | Run an approved plan | 3 |
 
@@ -324,7 +348,7 @@ It becomes worthwhile if several people need to follow runs or answer escalation
 - a Python API with unit tests and no Docker
 - a Node web app with a database, Docker Compose and browser e2e tests
 
-Each is copied into a temporary Git repo for a test run. Most orchestrator tests use a fake agent runner with scripted responses, so they are fast, repeatable and free. A smaller set uses real agents and a disposable GitHub repo.
+Each is copied into a temporary Git repo for a test run. Most orchestrator tests use a fake agent runner with scripted responses, so they are fast, repeatable and free. `scripts/try-fixture.sh` runs a sample with real agents, without pushing anything.
 
 ### Stage 1: one ticket to a PR
 
@@ -332,18 +356,19 @@ Includes the CLI, state store, agent runner for Claude Code, isolated environmen
 
 Done when:
 
-- [ ] A Markdown ticket goes from file to PR without manual coding, on both sample projects
-- [ ] Both use the same orchestrator code, with only the config differing
+- [x] A Markdown ticket goes from file to verified branch without manual coding, on both sample projects
+- [ ] A real PR is opened on GitHub (so far only tested with a stand-in for `gh`)
+- [x] Both use the same orchestrator code, with only the config differing
 - [ ] It also works on one real project outside this repo
-- [ ] Killing the process in any state and resuming works
-- [ ] A coder's change to a protected test is detected and rejected
-- [ ] Reaching a limit creates an escalation
-- [ ] The PR shows the criteria, check results, review and cost
-- [ ] Two runs on the same project don't collide
+- [x] Killing the process in any state and resuming works
+- [x] A coder's change to a protected test is detected and rejected
+- [x] Reaching a limit creates an escalation
+- [x] The PR shows the criteria, check results, review and cost
+- [x] Two runs on the same project don't collide
 
 ### Stage 2: automatic merge for low-risk tickets
 
-Adds sandboxing, the serial merge queue, conflict resolver, e2e on `main`, automatic revert, and pi as a second runner.
+Adds containers for agents and project commands, the serial merge queue, conflict resolver, e2e on `main`, automatic revert, and pi as a second runner.
 
 Done when:
 
