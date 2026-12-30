@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Tasks</title>
+  </head>
+  <body>
+    <h1>Tasks</h1>
+    <form id="add">
+      <label>New task <input name="title" required></label>
+      <button>Add</button>
+    </form>
+    <ul id="tasks"></ul>
+    <script type="module">
+      const list = document.querySelector("#tasks");
+      const form = document.querySelector("#add");
+
+      function show(task) {
+        const item = document.createElement("li");
+        item.textContent = task.title;
+        list.append(item);
+      }
+
+      form.addEventListener("submit", async (event) => {
+        event.preventDefault();
+        const response = await fetch("/api/tasks", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ title: form.elements.title.value }),
+        });
+        if (!response.ok) return;
+        show(await response.json());
+        form.reset();
+      });
+
+      const response = await fetch("/api/tasks");
+      (await response.json()).forEach(show);
+    </script>
+  </body>
+</html>

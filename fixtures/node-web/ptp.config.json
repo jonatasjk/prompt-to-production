@@ -1,0 +1,16 @@
+{
+  "commands": {
+    "setup": "npm ci --no-audit --no-fund && npx playwright install chromium",
+    "start": "docker compose up -d --wait",
+    "stop": "docker compose down -v",
+    "check": "npm run check",
+    "test": "npm test",
+    "e2e": "npm run e2e"
+  },
+  "testPaths": ["tests/**", "e2e/**", "playwright.config.js"],
+  "escalatePaths": ["compose.yml", "eslint.config.js"],
+  "env": {
+    "PORT": "${PTP_PORT_0}",
+    "DB_PORT": "${PTP_PORT_1}"
+  }
+}

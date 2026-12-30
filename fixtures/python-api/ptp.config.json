@@ -1,0 +1,8 @@
+{
+  "commands": {
+    "setup": "uv sync --quiet --locked",
+    "check": "uv run ruff check .",
+    "test": "uv run pytest -q"
+  },
+  "testPaths": ["tests/**"]
+}
